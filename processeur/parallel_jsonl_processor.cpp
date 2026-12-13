@@ -1,512 +1,628 @@
 /**
- * Parallel JSONL Processor
- * High-performance C++17 processor for JSON Lines data using simdjson and OpenMP
- * 
- * Features:
- * - Zero-copy memory-mapped file loading via simdjson
- * - SIMD-accelerated JSON parsing (>10 GB/s)
- * - OpenMP parallel processing with block-based line splitting
- * - Thread-local data structures for lock-free processing
- * - Word frequency analysis with top-N extraction
- * - Performance metrics and speedup calculation
+ * Processeur JSONL parallele
+ * Processeur C++17 haute performance pour les donnees JSON Lines
+ * utilisant simdjson et OpenMP
+ *
+ * Fonctionnalites :
+ * - Chargement zero-copie par memoire mappee (mmap) avec repli std::string
+ * - Parsing JSON accelifere par SIMD via simdjson
+ * - Traitement parallele OpenMP avec blocs contigus alignes sur les lignes
+ * - Structures thread-local sans verrou pendant le traitement
+ * - Analyse de frequence de mots ASCII avec extraction top-N
+ * - Metriques de performance et calcul du speedup
  */
 
-#include <iostream>
-#include <fstream>
-#include <string>
-#include <vector>
-#include <unordered_map>
 #include <algorithm>
 #include <chrono>
-#include <cstring>
+#include <cstddef>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
-#include <sstream>
-#include <cctype>
+#include <iostream>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
-// simdjson for high-performance JSON parsing
-#include "simdjson.h"
-
-// OpenMP for parallel processing
 #ifdef _OPENMP
 #include <omp.h>
 #else
-#warning "OpenMP not enabled. Compile with -fopenmp for parallel processing."
+#warning "OpenMP non active. Compiler avec -fopenmp pour le traitement parallele."
+static int omp_get_thread_num() { return 0; }
+static int omp_get_max_threads() { return 1; }
 #endif
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "simdjson.h"
 
 namespace fs = std::filesystem;
 
-/**
- * Structure to hold local statistics for each thread
- * Thread-local to avoid mutex contention during processing
- */
-struct ThreadLocalStats {
-    size_t pages_processed = 0;
-    size_t paragraphs_processed = 0;
-    size_t words_processed = 0;
-    std::unordered_map<std::string, size_t> word_frequency;
-    
-    void merge(const ThreadLocalStats& other) {
-        pages_processed += other.pages_processed;
-        paragraphs_processed += other.paragraphs_processed;
-        words_processed += other.words_processed;
-        
-        for (const auto& [word, count] : other.word_frequency) {
-            word_frequency[word] += count;
+// ---------------------------------------------------------------------------
+// Entree fichier memoire mappee (zero-copie) avec repli std::string
+// ---------------------------------------------------------------------------
+
+class FichierMappe {
+public:
+    FichierMappe() = default;
+    FichierMappe(const FichierMappe&) = delete;
+    FichierMappe& operator=(const FichierMappe&) = delete;
+
+    ~FichierMappe() { fermer(); }
+
+    bool ouvrir(const std::string& chemin, size_t& taille_sortie) {
+        fermer();
+#ifdef _WIN32
+        handle_fichier_ = CreateFileA(chemin.c_str(), GENERIC_READ,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_fichier_ == INVALID_HANDLE_VALUE) {
+            return false;
         }
+        LARGE_INTEGER taille_fichier{};
+        if (!GetFileSizeEx(handle_fichier_, &taille_fichier)) {
+            fermer();
+            return false;
+        }
+        if (taille_fichier.QuadPart == 0) {
+            fermer();
+            taille_sortie = 0;
+            return true;  // fichier vide : rien a mapper
+        }
+        handle_mapping_ = CreateFileMappingA(handle_fichier_, nullptr, PAGE_READONLY,
+                                             0, 0, nullptr);
+        if (handle_mapping_ == nullptr) {
+            fermer();
+            return false;
+        }
+        donnees_ = static_cast<const char*>(
+            MapViewOfFile(handle_mapping_, FILE_MAP_READ, 0, 0, 0));
+        if (donnees_ == nullptr) {
+            fermer();
+            return false;
+        }
+        taille_ = static_cast<size_t>(taille_fichier.QuadPart);
+#else
+        fd_ = ::open(chemin.c_str(), O_RDONLY);
+        if (fd_ < 0) {
+            return false;
+        }
+        struct stat st;
+        if (fstat(fd_, &st) != 0) {
+            fermer();
+            return false;
+        }
+        taille_ = static_cast<size_t>(st.st_size);
+        if (taille_ == 0) {
+            taille_sortie = 0;
+            return true;  // fichier vide : rien a mapper
+        }
+        void* zone_mappee = mmap(nullptr, taille_, PROT_READ, MAP_PRIVATE, fd_, 0);
+        if (zone_mappee == MAP_FAILED) {
+            fermer();
+            return false;
+        }
+        donnees_ = static_cast<const char*>(zone_mappee);
+#endif
+        taille_sortie = taille_;
+        return true;
+    }
+
+    void fermer() {
+#ifdef _WIN32
+        if (donnees_ != nullptr) {
+            UnmapViewOfFile(const_cast<char*>(donnees_));
+            donnees_ = nullptr;
+        }
+        if (handle_mapping_ != nullptr) {
+            CloseHandle(handle_mapping_);
+            handle_mapping_ = nullptr;
+        }
+        if (handle_fichier_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle_fichier_);
+            handle_fichier_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (donnees_ != nullptr) {
+            munmap(const_cast<char*>(donnees_), taille_);
+            donnees_ = nullptr;
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+        taille_ = 0;
+    }
+
+    const char* donnees() const { return donnees_; }
+    size_t taille() const { return taille_; }
+
+private:
+    const char* donnees_ = nullptr;
+    size_t taille_ = 0;
+#ifdef _WIN32
+    HANDLE handle_fichier_ = INVALID_HANDLE_VALUE;
+    HANDLE handle_mapping_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
+
+struct DonneesEntree {
+    FichierMappe fichier_mappe;
+    std::string repli;  // utilise seulement si mmap est indisponible
+    bool utilise_mmap = false;
+
+    const char* donnees() const {
+        if (utilise_mmap) {
+            return fichier_mappe.donnees();
+        }
+        return repli.data();  // pointeur valide meme vide (C++17)
+    }
+
+    size_t taille() const {
+        return utilise_mmap ? fichier_mappe.taille() : repli.size();
     }
 };
 
-/**
- * Structure to hold global statistics
- * Merged from all thread-local stats after parallel processing
- */
-struct GlobalStats {
-    size_t total_pages = 0;
-    size_t total_paragraphs = 0;
-    size_t total_words = 0;
-    size_t unique_words = 0;
-    std::vector<std::pair<std::string, size_t>> top_words;
-    double processing_time_seconds = 0.0;
-    double throughput_mb_per_sec = 0.0;
-    double speedup = 0.0;
-};
-
-/**
- * Represents a block of the file to be processed by a thread
- * Adjusted to not split JSON lines
- */
-struct FileBlock {
-    size_t start_offset;
-    size_t end_offset;
-    size_t start_line;  // Line number where this block starts
-};
-
-/**
- * Normalize a word to lowercase and remove non-alphabetic characters
- */
-std::string normalize_word(const std::string& word) {
-    std::string normalized;
-    normalized.reserve(word.size());
-    
-    for (char c : word) {
-        if (std::isalpha(static_cast<unsigned char>(c))) {
-            normalized += std::tolower(static_cast<unsigned char>(c));
-        }
+bool charger_entree(const std::string& nom_fichier, DonneesEntree& entree) {
+    size_t taille_mmap = 0;
+    if (entree.fichier_mappe.ouvrir(nom_fichier, taille_mmap)) {
+        entree.utilise_mmap = (taille_mmap > 0);
+        return true;
     }
-    
-    return normalized;
-}
-
-/**
- * Extract words from text and update frequency map
- * Ignores words with less than 3 characters
- */
-void extract_words(const std::string& text, std::unordered_map<std::string, size_t>& word_freq, size_t& word_count) {
-    std::istringstream iss(text);
-    std::string word;
-    
-    while (iss >> word) {
-        std::string normalized = normalize_word(word);
-        
-        if (normalized.length() >= 3) {
-            word_freq[normalized]++;
-            word_count++;
-        }
-    }
-}
-
-/**
- * Find the next newline character starting from offset
- * Returns the offset of the newline, or the file size if not found
- */
-size_t find_next_newline(const char* data, size_t offset, size_t file_size) {
-    for (size_t i = offset; i < file_size; ++i) {
-        if (data[i] == '\n') {
-            return i;
-        }
-    }
-    return file_size;
-}
-
-/**
- * Find the previous newline character before offset
- * Returns the offset after the newline, or 0 if not found
- */
-size_t find_previous_newline(const char* data, size_t offset) {
-    for (size_t i = offset; i > 0; --i) {
-        if (data[i - 1] == '\n') {
-            return i;
-        }
-    }
-    return 0;
-}
-
-/**
- * Split file into blocks for parallel processing
- * Ensures blocks don't split JSON lines
- */
-std::vector<FileBlock> create_file_blocks(const char* data, size_t file_size, int num_threads) {
-    std::vector<FileBlock> blocks;
-    
-    if (num_threads <= 0) {
-        num_threads = 1;
-    }
-    
-    size_t block_size = file_size / num_threads;
-    
-    for (int i = 0; i < num_threads; ++i) {
-        FileBlock block;
-        block.start_offset = i * block_size;
-        
-        if (i == num_threads - 1) {
-            // Last block gets the remainder
-            block.end_offset = file_size;
-        } else {
-            block.end_offset = (i + 1) * block_size;
-            
-            // Adjust end_offset to not split a line
-            size_t next_newline = find_next_newline(data, block.end_offset, file_size);
-            block.end_offset = next_newline;
-        }
-        
-        // Adjust start_offset to not split a line (except for first block)
-        if (i > 0) {
-            size_t prev_newline = find_previous_newline(data, block.start_offset);
-            block.start_offset = prev_newline;
-        }
-        
-        blocks.push_back(block);
-    }
-    
-    return blocks;
-}
-
-/**
- * Process a single JSON line and extract statistics
- */
-bool process_json_line(const std::string& line, simdjson::dom::parser& parser, 
-                      ThreadLocalStats& stats) {
-    if (line.empty() || line[0] != '{') {
+    // Repli : lecture complete du fichier en memoire
+    std::ifstream flux(nom_fichier, std::ios::binary);
+    if (!flux) {
         return false;
     }
-    
-    try {
-        // Parse JSON using simdjson
-        simdjson::dom::element doc = parser.parse(line);
-        
-        stats.pages_processed++;
-        
-        // Extract title
-        std::string title;
-        if (doc["title"].get(title) == simdjson::SUCCESS) {
-            extract_words(title, stats.word_frequency, stats.words_processed);
+    entree.repli.assign(std::istreambuf_iterator<char>(flux),
+                        std::istreambuf_iterator<char>());
+    entree.utilise_mmap = false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Structures de statistiques
+// ---------------------------------------------------------------------------
+
+struct StatsLocales {
+    size_t pages_traitees = 0;
+    size_t paragraphes_traitees = 0;
+    size_t mots_traitees = 0;
+    size_t lignes_malformees = 0;
+    std::unordered_map<std::string, size_t> frequence_mots;
+
+    void fusionner(const StatsLocales& autre) {
+        pages_traitees += autre.pages_traitees;
+        paragraphes_traitees += autre.paragraphes_traitees;
+        mots_traitees += autre.mots_traitees;
+        lignes_malformees += autre.lignes_malformees;
+        for (const auto& [mot, compte] : autre.frequence_mots) {
+            frequence_mots[mot] += compte;
         }
-        
-        // Extract paragraphs
-        if (doc["paragraphs"].is_array()) {
-            for (auto paragraph : doc["paragraphs"].get_array()) {
-                std::string text;
-                if (paragraph.get(text) == simdjson::SUCCESS) {
-                    extract_words(text, stats.word_frequency, stats.words_processed);
-                    stats.paragraphs_processed++;
+    }
+};
+
+struct StatsGlobales {
+    size_t pages_totales = 0;
+    size_t paragraphes_totaux = 0;
+    size_t mots_totaux = 0;
+    size_t mots_uniques = 0;
+    size_t lignes_malformees = 0;
+    std::vector<std::pair<std::string, size_t>> mots_plus_frequents;
+    double temps_traitement_secondes = 0.0;
+    double debit_mo_par_sec = 0.0;
+    double acceleration = 0.0;
+};
+
+struct BlocFichier {
+    size_t debut_offset;
+    size_t fin_offset;
+};
+
+// ---------------------------------------------------------------------------
+// Extraction de mots (ASCII uniquement, faible allocation)
+// ---------------------------------------------------------------------------
+
+inline bool est_caractere_mot(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+void extraire_mots(const char* texte, size_t longueur,
+                   std::unordered_map<std::string, size_t>& frequence_mots,
+                   size_t& compteur_mots) {
+    thread_local std::string mot;
+    mot.clear();
+
+    auto vider = [&]() {
+        if (mot.size() >= 3) {
+            frequence_mots[mot]++;
+            ++compteur_mots;
+        }
+        mot.clear();
+    };
+
+    for (size_t i = 0; i < longueur; ++i) {
+        unsigned char c = static_cast<unsigned char>(texte[i]);
+        if (est_caractere_mot(c)) {
+            mot += static_cast<char>(c | 0x20);  // tolower ASCII
+        } else {
+            vider();
+        }
+    }
+    vider();
+}
+
+// ---------------------------------------------------------------------------
+// Decoupage en blocs : contigus, alignes sur les lignes, sans chevauchement
+// ---------------------------------------------------------------------------
+
+size_t trouver_prochain_saut_ligne(const char* donnees, size_t offset, size_t taille_fichier) {
+    for (size_t i = offset; i < taille_fichier; ++i) {
+        if (donnees[i] == '\n') {
+            return i;
+        }
+    }
+    return taille_fichier;
+}
+
+std::vector<BlocFichier> creer_blocs_fichier(const char* donnees, size_t taille_fichier,
+                                             int nb_threads) {
+    std::vector<BlocFichier> blocs;
+    if (nb_threads <= 1 || taille_fichier == 0) {
+        blocs.push_back({0, taille_fichier});
+        return blocs;
+    }
+
+    blocs.reserve(static_cast<size_t>(nb_threads));
+    size_t fin_precedente = 0;
+    for (int i = 0; i < nb_threads; ++i) {
+        BlocFichier bloc;
+        bloc.debut_offset = fin_precedente;
+        if (i == nb_threads - 1) {
+            bloc.fin_offset = taille_fichier;
+        } else {
+            // Frontiere juste apres le saut de ligne terminant la ligne qui
+            // contient le point de coupure nominal -> le bloc suivant commence
+            // sur une frontiere de ligne : aucune ligne traitee deux fois.
+            size_t nominal = static_cast<size_t>(
+                static_cast<long double>(i + 1) * taille_fichier / nb_threads);
+            if (nominal <= fin_precedente) {
+                nominal = fin_precedente + 1;
+            }
+            size_t saut = trouver_prochain_saut_ligne(donnees, nominal, taille_fichier);
+            bloc.fin_offset = (saut < taille_fichier) ? saut + 1 : taille_fichier;
+            if (bloc.fin_offset < bloc.debut_offset) {
+                bloc.fin_offset = bloc.debut_offset;
+            }
+        }
+        blocs.push_back(bloc);
+        fin_precedente = bloc.fin_offset;
+    }
+    return blocs;
+}
+
+// ---------------------------------------------------------------------------
+// Traitement JSON par ligne
+// ---------------------------------------------------------------------------
+
+bool traiter_ligne_json(const std::string& ligne, simdjson::dom::parser& parseur,
+                        StatsLocales& statistiques) {
+    if (ligne.empty() || ligne[0] != '{') {
+        ++statistiques.lignes_malformees;
+        return false;
+    }
+
+    try {
+        simdjson::dom::element doc = parseur.parse(ligne);
+
+        statistiques.pages_traitees++;
+
+        std::string titre;
+        if (doc["titre"].get(titre) == simdjson::SUCCESS) {
+            extraire_mots(titre.data(), titre.size(),
+                          statistiques.frequence_mots, statistiques.mots_traitees);
+        }
+
+        if (doc["paragraphes"].error() == simdjson::SUCCESS &&
+            doc["paragraphes"].is_array()) {
+            for (auto paragraphe : doc["paragraphes"].get_array()) {
+                std::string texte;
+                if (paragraphe.get(texte) == simdjson::SUCCESS) {
+                    extraire_mots(texte.data(), texte.size(),
+                                  statistiques.frequence_mots, statistiques.mots_traitees);
+                    statistiques.paragraphes_traitees++;
                 }
             }
         }
-        
+
         return true;
-        
-    } catch (const simdjson::simdjson_error& e) {
-        // Skip malformed JSON lines
+
+    } catch (const simdjson::simdjson_error&) {
+        ++statistiques.lignes_malformees;
+        return false;
+    } catch (...) {
+        ++statistiques.lignes_malformees;
         return false;
     }
 }
 
-/**
- * Process a file block in a single thread
- */
-void process_file_block(const char* data, const FileBlock& block, 
-                       ThreadLocalStats& stats) {
-    // Create a thread-local parser
-    simdjson::dom::parser parser;
-    
-    size_t current_offset = block.start_offset;
-    size_t line_start = current_offset;
-    
-    // Process each line in the block
-    while (current_offset < block.end_offset) {
-        if (data[current_offset] == '\n') {
-            // Extract line
-            std::string line(data + line_start, current_offset - line_start);
-            
-            // Process the line
-            process_json_line(line, parser, stats);
-            
-            // Move to next line
-            line_start = current_offset + 1;
-        }
-        current_offset++;
-    }
-    
-    // Process the last line if it doesn't end with newline
-    if (line_start < block.end_offset) {
-        std::string line(data + line_start, block.end_offset - line_start);
-        process_json_line(line, parser, stats);
-    }
-}
+void traiter_bloc_fichier(const char* donnees, const BlocFichier& bloc,
+                          StatsLocales& statistiques) {
+    simdjson::dom::parser parseur;
+    std::string ligne;
+    ligne.reserve(8192);
 
-/**
- * Get top N words from frequency map
- */
-std::vector<std::pair<std::string, size_t>> get_top_words(
-    const std::unordered_map<std::string, size_t>& word_freq, size_t n) {
-    
-    std::vector<std::pair<std::string, size_t>> words(word_freq.begin(), word_freq.end());
-    
-    // Sort by frequency (descending)
-    std::sort(words.begin(), words.end(), 
-        [](const auto& a, const auto& b) {
-            return a.second > b.second;
-        });
-    
-    // Return top N
-    if (words.size() > n) {
-        words.resize(n);
-    }
-    
-    return words;
-}
-
-/**
- * Process JSONL file sequentially (baseline for speedup calculation)
- */
-GlobalStats process_sequential(const std::string& filename) {
-    GlobalStats stats;
-    ThreadLocalStats local_stats;
-    
-    auto start_time = std::chrono::high_resolution_clock::now();
-    
-    // Load file using simdjson padded_string
-    simdjson::padded_string file_content = simdjson::padded_string::load(filename);
-    const char* data = file_content.data();
-    size_t file_size = file_content.size();
-    
-    // Process line by line
-    size_t line_start = 0;
-    simdjson::dom::parser parser;
-    
-    for (size_t i = 0; i <= file_size; ++i) {
-        if (i == file_size || data[i] == '\n') {
-            std::string line(data + line_start, i - line_start);
-            process_json_line(line, parser, local_stats);
-            line_start = i + 1;
+    size_t debut_ligne = bloc.debut_offset;
+    for (size_t i = bloc.debut_offset; i < bloc.fin_offset; ++i) {
+        if (donnees[i] == '\n') {
+            ligne.assign(donnees + debut_ligne, i - debut_ligne);
+            traiter_ligne_json(ligne, parseur, statistiques);
+            debut_ligne = i + 1;
         }
     }
-    
-    auto end_time = std::chrono::high_resolution_clock::now();
-    
-    stats.total_pages = local_stats.pages_processed;
-    stats.total_paragraphs = local_stats.paragraphs_processed;
-    stats.total_words = local_stats.words_processed;
-    stats.unique_words = local_stats.word_frequency.size();
-    stats.top_words = get_top_words(local_stats.word_frequency, 10);
-    
-    std::chrono::duration<double> elapsed = end_time - start_time;
-    stats.processing_time_seconds = elapsed.count();
-    
-    // Calculate file size in MB
-    double file_size_mb = file_size / (1024.0 * 1024.0);
-    stats.throughput_mb_per_sec = file_size_mb / stats.processing_time_seconds;
-    
-    return stats;
+    if (debut_ligne < bloc.fin_offset) {
+        ligne.assign(donnees + debut_ligne, bloc.fin_offset - debut_ligne);
+        traiter_ligne_json(ligne, parseur, statistiques);
+    }
 }
 
-/**
- * Process JSONL file in parallel using OpenMP
- */
-GlobalStats process_parallel(const std::string& filename, int num_threads) {
-    GlobalStats stats;
-    
-    auto start_time = std::chrono::high_resolution_clock::now();
-    
-    // Load file using simdjson padded_string (zero-copy mmap)
-    simdjson::padded_string file_content = simdjson::padded_string::load(filename);
-    const char* data = file_content.data();
-    size_t file_size = file_content.size();
-    
-    // Create file blocks for parallel processing
-    std::vector<FileBlock> blocks = create_file_blocks(data, file_size, num_threads);
-    
-    // Thread-local statistics
-    std::vector<ThreadLocalStats> thread_stats(num_threads);
-    
-    // Process blocks in parallel using OpenMP
-    #pragma omp parallel num_threads(num_threads)
+// ---------------------------------------------------------------------------
+// Extraction top-N
+// ---------------------------------------------------------------------------
+
+std::vector<std::pair<std::string, size_t>> obtenir_mots_top(
+    const std::unordered_map<std::string, size_t>& frequence_mots, size_t n) {
+    std::vector<std::pair<std::string, size_t>> mots(frequence_mots.begin(),
+                                                    frequence_mots.end());
+    std::sort(mots.begin(), mots.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+    if (mots.size() > n) {
+        mots.resize(n);
+    }
+    return mots;
+}
+
+StatsGlobales finaliser_stats(StatsLocales& local, double secondes_ecoulees,
+                              size_t taille_fichier, size_t nb_top) {
+    StatsGlobales statistiques;
+    statistiques.pages_totales = local.pages_traitees;
+    statistiques.paragraphes_totaux = local.paragraphes_traitees;
+    statistiques.mots_totaux = local.mots_traitees;
+    statistiques.mots_uniques = local.frequence_mots.size();
+    statistiques.lignes_malformees = local.lignes_malformees;
+    statistiques.mots_plus_frequents = obtenir_mots_top(local.frequence_mots, nb_top);
+    statistiques.temps_traitement_secondes = secondes_ecoulees;
+
+    double taille_fichier_mo = taille_fichier / (1024.0 * 1024.0);
+    statistiques.debit_mo_par_sec =
+        secondes_ecoulees > 1e-9 ? taille_fichier_mo / secondes_ecoulees : 0.0;
+    return statistiques;
+}
+
+// ---------------------------------------------------------------------------
+// Baseline sequentiel et traitement parallele (partagent une seule entree)
+// ---------------------------------------------------------------------------
+
+StatsGlobales traiter_sequentiel(const DonneesEntree& entree, size_t nb_top = 10) {
+    StatsLocales resultats_locaux;
+    const char* donnees = entree.donnees();
+    const size_t taille_fichier = entree.taille();
+
+    auto debut_temps = std::chrono::high_resolution_clock::now();
+
+    simdjson::dom::parser parseur;
+    std::string ligne;
+    ligne.reserve(8192);
+
+    size_t debut_ligne = 0;
+    for (size_t i = 0; i < taille_fichier; ++i) {
+        if (donnees[i] == '\n') {
+            ligne.assign(donnees + debut_ligne, i - debut_ligne);
+            traiter_ligne_json(ligne, parseur, resultats_locaux);
+            debut_ligne = i + 1;
+        }
+    }
+    if (debut_ligne < taille_fichier) {
+        ligne.assign(donnees + debut_ligne, taille_fichier - debut_ligne);
+        traiter_ligne_json(ligne, parseur, resultats_locaux);
+    }
+
+    auto fin_temps = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> ecoule = fin_temps - debut_temps;
+    return finaliser_stats(resultats_locaux, ecoule.count(), taille_fichier, nb_top);
+}
+
+StatsGlobales traiter_parallel(const DonneesEntree& entree, int nb_threads,
+                               size_t nb_top = 10) {
+    const char* donnees = entree.donnees();
+    const size_t taille_fichier = entree.taille();
+
+    auto debut_temps = std::chrono::high_resolution_clock::now();
+
+    std::vector<BlocFichier> blocs = creer_blocs_fichier(donnees, taille_fichier,
+                                                        nb_threads);
+    std::vector<StatsLocales> resultats_par_thread(blocs.size());
+
+    #pragma omp parallel num_threads(nb_threads)
     {
-        int thread_id = omp_get_thread_num();
-        
+        int id_thread = omp_get_thread_num();
         #pragma omp for schedule(static)
-        for (size_t i = 0; i < blocks.size(); ++i) {
-            process_file_block(data, blocks[i], thread_stats[thread_id]);
+        for (size_t i = 0; i < blocs.size(); ++i) {
+            // Garde-fou : OpenMP peut creer moins de threads que demande
+            if (id_thread < static_cast<int>(resultats_par_thread.size())) {
+                traiter_bloc_fichier(donnees, blocs[i], resultats_par_thread[id_thread]);
+            }
         }
     }
-    
-    // Merge thread-local statistics
-    ThreadLocalStats merged_stats;
-    for (const auto& local : thread_stats) {
-        merged_stats.merge(local);
+
+    StatsLocales resultats_fusionnes;
+    for (const auto& local : resultats_par_thread) {
+        resultats_fusionnes.fusionner(local);
     }
-    
-    auto end_time = std::chrono::high_resolution_clock::now();
-    
-    stats.total_pages = merged_stats.pages_processed;
-    stats.total_paragraphs = merged_stats.paragraphs_processed;
-    stats.total_words = merged_stats.words_processed;
-    stats.unique_words = merged_stats.word_frequency.size();
-    stats.top_words = get_top_words(merged_stats.word_frequency, 10);
-    
-    std::chrono::duration<double> elapsed = end_time - start_time;
-    stats.processing_time_seconds = elapsed.count();
-    
-    // Calculate file size in MB
-    double file_size_mb = file_size / (1024.0 * 1024.0);
-    stats.throughput_mb_per_sec = file_size_mb / stats.processing_time_seconds;
-    
-    return stats;
+
+    auto fin_temps = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> ecoule = fin_temps - debut_temps;
+    return finaliser_stats(resultats_fusionnes, ecoule.count(), taille_fichier, nb_top);
 }
 
-/**
- * Print statistics to console
- */
-void print_statistics(const GlobalStats& stats, bool parallel, int num_threads) {
+// ---------------------------------------------------------------------------
+// Affichage
+// ---------------------------------------------------------------------------
+
+void afficher_statistiques(const StatsGlobales& statistiques, bool parallele, int nb_threads) {
     std::cout << "\n========================================\n";
-    std::cout << "JSONL Processing Statistics\n";
+    std::cout << "Statistiques de traitement JSONL\n";
     std::cout << "========================================\n";
-    
-    if (parallel) {
-        std::cout << "Mode: Parallel (OpenMP)\n";
-        std::cout << "Threads: " << num_threads << "\n";
+
+    if (parallele) {
+        std::cout << "Mode : Parallele (OpenMP)\n";
+        std::cout << "Threads : " << nb_threads << "\n";
     } else {
-        std::cout << "Mode: Sequential (Baseline)\n";
+        std::cout << "Mode : Sequentiel (reference)\n";
     }
-    
+
     std::cout << "----------------------------------------\n";
-    std::cout << "Content Statistics:\n";
-    std::cout << "  Total pages processed: " << stats.total_pages << "\n";
-    std::cout << "  Total paragraphs: " << stats.total_paragraphs << "\n";
-    std::cout << "  Total words: " << stats.total_words << "\n";
-    std::cout << "  Unique words: " << stats.unique_words << "\n";
-    
-    std::cout << "----------------------------------------\n";
-    std::cout << "Top 10 Most Frequent Words:\n";
-    for (size_t i = 0; i < stats.top_words.size(); ++i) {
-        const auto& [word, count] = stats.top_words[i];
-        std::cout << "  " << (i + 1) << ". \"" << word << "\": " << count << "\n";
+    std::cout << "Statistiques de contenu :\n";
+    std::cout << "  Pages traitees au total : " << statistiques.pages_totales << "\n";
+    std::cout << "  Paragraphes au total : " << statistiques.paragraphes_totaux << "\n";
+    std::cout << "  Mots au total : " << statistiques.mots_totaux << "\n";
+    std::cout << "  Mots uniques : " << statistiques.mots_uniques << "\n";
+    if (statistiques.lignes_malformees > 0) {
+        std::cout << "  Lignes malformees/ignorees : " << statistiques.lignes_malformees << "\n";
     }
-    
+
     std::cout << "----------------------------------------\n";
-    std::cout << "Performance Metrics:\n";
-    std::cout << "  Processing time: " << std::fixed << std::setprecision(3) 
-              << stats.processing_time_seconds << " seconds\n";
-    std::cout << "  Throughput: " << std::fixed << std::setprecision(2) 
-              << stats.throughput_mb_per_sec << " MB/s\n";
-    
-    if (stats.speedup > 0) {
-        std::cout << "  Speedup: " << std::fixed << std::setprecision(2) 
-                  << stats.speedup << "x\n";
-        std::cout << "  Efficiency: " << std::fixed << std::setprecision(1) 
-                  << (stats.speedup / num_threads * 100.0) << "%\n";
+    std::cout << "Top " << statistiques.mots_plus_frequents.size() << " des mots les plus frequents :\n";
+    for (size_t i = 0; i < statistiques.mots_plus_frequents.size(); ++i) {
+        const auto& [mot, compte] = statistiques.mots_plus_frequents[i];
+        std::cout << "  " << (i + 1) << ". \"" << mot << "\" : " << compte << "\n";
     }
-    
+
+    std::cout << "----------------------------------------\n";
+    std::cout << "Metriques de performance :\n";
+    std::cout << "  Temps de traitement : " << std::fixed << std::setprecision(3)
+              << statistiques.temps_traitement_secondes << " secondes\n";
+    std::cout << "  Debit : " << std::fixed << std::setprecision(2)
+              << statistiques.debit_mo_par_sec << " Mo/s\n";
+
+    if (statistiques.acceleration > 0) {
+        std::cout << "  Acceleration : " << std::fixed << std::setprecision(2)
+                  << statistiques.acceleration << "x\n";
+        std::cout << "  Efficacite : " << std::fixed << std::setprecision(1)
+                  << (statistiques.acceleration / nb_threads * 100.0) << "%\n";
+    }
+
     std::cout << "========================================\n\n";
 }
 
-/**
- * Main function
- */
+// ---------------------------------------------------------------------------
+// Point d'entree
+// ---------------------------------------------------------------------------
+
 int main(int argc, char* argv[]) {
-    std::string filename;
-    int num_threads = 0;
-    bool run_sequential = false;
-    bool help = false;
-    
-    // Parse command line arguments
+    std::string nom_fichier;
+    int nb_threads = 0;
+    size_t nb_top = 10;
+    bool mode_sequentiel = false;
+    bool aide = false;
+
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        
-        if (arg == "-h" || arg == "--help") {
-            help = true;
-        } else if (arg == "-t" || arg == "--threads") {
+        std::string argument = argv[i];
+
+        if (argument == "-h" || argument == "--help") {
+            aide = true;
+        } else if (argument == "-t" || argument == "--threads") {
             if (i + 1 < argc) {
-                num_threads = std::atoi(argv[++i]);
+                nb_threads = std::atoi(argv[++i]);
             }
-        } else if (arg == "-s" || arg == "--sequential") {
-            run_sequential = true;
-        } else if (arg[0] != '-') {
-            filename = arg;
+        } else if (argument == "-n" || argument == "--top") {
+            if (i + 1 < argc) {
+                nb_top = static_cast<size_t>(std::max(0, std::atoi(argv[++i])));
+            }
+        } else if (argument == "-s" || argument == "--sequential") {
+            mode_sequentiel = true;
+        } else if (!argument.empty() && argument[0] != '-') {
+            nom_fichier = argument;
         }
     }
-    
-    if (help || filename.empty()) {
-        std::cout << "Usage: " << argv[0] << " <jsonl_file> [options]\n";
-        std::cout << "Options:\n";
-        std::cout << "  -t, --threads <n>    Number of threads (default: all available cores)\n";
-        std::cout << "  -s, --sequential     Run sequential baseline only\n";
-        std::cout << "  -h, --help           Show this help message\n";
-        std::cout << "\nExample:\n";
+
+    if (aide || nom_fichier.empty()) {
+        std::cout << "Usage : " << argv[0] << " <fichier_jsonl> [options]\n";
+        std::cout << "Options :\n";
+        std::cout << "  -t, --threads <n>    Nombre de threads (defaut : tous les coeurs)\n";
+        std::cout << "  -n, --top <n>        Nombre de mots frequents affiches (defaut : 10)\n";
+        std::cout << "  -s, --sequential     Executer uniquement la reference sequentielle\n";
+        std::cout << "  -h, --help           Afficher cette aide\n";
+        std::cout << "\nExemple :\n";
         std::cout << "  " << argv[0] << " scraped_data.jsonl -t 8\n";
         return 0;
     }
-    
-    // Check if file exists
-    if (!fs::exists(filename)) {
-        std::cerr << "Error: File '" << filename << "' not found.\n";
+
+    if (!fs::exists(nom_fichier)) {
+        std::cerr << "Erreur : fichier '" << nom_fichier << "' introuvable.\n";
         return 1;
     }
-    
-    // Determine number of threads
-    if (num_threads <= 0) {
+
+    if (nb_threads <= 0) {
         #ifdef _OPENMP
-        num_threads = omp_get_max_threads();
+        nb_threads = omp_get_max_threads();
         #else
-        num_threads = 1;
+        nb_threads = 1;
         #endif
     }
-    
-    std::cout << "Parallel JSONL Processor\n";
-    std::cout << "========================\n";
-    std::cout << "Input file: " << filename << "\n";
-    std::cout << "Number of threads: " << num_threads << "\n\n";
-    
-    GlobalStats parallel_stats, sequential_stats;
-    
-    // Run sequential baseline if requested or for comparison
-    if (run_sequential) {
-        std::cout << "Running sequential baseline...\n";
-        sequential_stats = process_sequential(filename);
-        print_statistics(sequential_stats, false, 1);
+
+    // Chargement unique de l'entree (mmap si possible), partage entre les runs
+    DonneesEntree entree;
+    if (!charger_entree(nom_fichier, entree)) {
+        std::cerr << "Erreur : impossible de lire le fichier '" << nom_fichier << "'.\n";
+        return 1;
+    }
+
+    std::cout << "Processeur JSONL parallele\n";
+    std::cout << "==========================\n";
+    std::cout << "Fichier d'entree : " << nom_fichier << "\n";
+    std::cout << "Taille : " << std::fixed << std::setprecision(2)
+              << (entree.taille() / (1024.0 * 1024.0)) << " Mo\n";
+    std::cout << "Chargement : " << (entree.utilise_mmap ? "memoire mappee (zero-copie)" : "en memoire") << "\n";
+    std::cout << "Nombre de threads : " << nb_threads << "\n\n";
+
+    if (mode_sequentiel) {
+        std::cout << "Execution de la reference sequentielle...\n";
+        StatsGlobales resultats_sequentiels = traiter_sequentiel(entree, nb_top);
+        afficher_statistiques(resultats_sequentiels, false, 1);
         return 0;
     }
-    
-    // Run parallel processing
-    std::cout << "Running parallel processing...\n";
-    parallel_stats = process_parallel(filename, num_threads);
-    
-    // Run sequential baseline for speedup calculation
-    std::cout << "Running sequential baseline for comparison...\n";
-    sequential_stats = process_sequential(filename);
-    
-    // Calculate speedup
-    if (sequential_stats.processing_time_seconds > 0) {
-        parallel_stats.speedup = sequential_stats.processing_time_seconds / 
-                                 parallel_stats.processing_time_seconds;
+
+    std::cout << "Execution du traitement parallele...\n";
+    StatsGlobales resultats_parallels = traiter_parallel(entree, nb_threads, nb_top);
+
+    std::cout << "Execution de la reference sequentielle pour comparaison...\n";
+    StatsGlobales resultats_sequentiels = traiter_sequentiel(entree, nb_top);
+
+    if (resultats_sequentiels.temps_traitement_secondes > 0 &&
+        resultats_parallels.temps_traitement_secondes > 0) {
+        resultats_parallels.acceleration = resultats_sequentiels.temps_traitement_secondes /
+                                       resultats_parallels.temps_traitement_secondes;
     }
-    
-    // Print results
-    print_statistics(parallel_stats, true, num_threads);
-    
-    std::cout << "Sequential baseline for comparison:\n";
-    print_statistics(sequential_stats, false, 1);
-    
+
+    afficher_statistiques(resultats_parallels, true, nb_threads);
+    std::cout << "Reference sequentielle pour comparaison :\n";
+    afficher_statistiques(resultats_sequentiels, false, 1);
+
     return 0;
 }

@@ -1,481 +1,710 @@
 #!/usr/bin/env python3
 """
-Massive Async Web Crawler
-High-performance asynchronous web crawler with politeness, error handling, and persistence.
+Robot d'exploration web asynchrone massif
+Exploration web haute performance avec politesse, gestion d'erreurs et persistance.
 """
 
-import asyncio
-import aiohttp
-import aiofiles
-import json
-import time
-import re
-import urllib.parse
-from urllib.parse import urljoin, urlparse
-from collections import defaultdict
-from typing import Set, Dict, List, Optional, Tuple
-from dataclasses import dataclass, asdict
-from datetime import datetime
 import argparse
+import asyncio
+import concurrent.futures
+import json
+import math
+import os
+import re
 import sys
+import time
+import urllib.parse
+import urllib.robotparser
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
-# Optional dependencies for enhanced performance
+import aiofiles
+import aiohttp
+from lxml import html
+
+# Dépendances optionnelles pour les performances
 try:
     import uvloop
-    UVLOOP_AVAILABLE = True
+    UVLOOP_DISPONIBLE = True
 except ImportError:
-    UVLOOP_AVAILABLE = False
+    UVLOOP_DISPONIBLE = False
 
 try:
     from fake_useragent import UserAgent
-    FAKE_UA_AVAILABLE = True
+    FAKE_UA_DISPONIBLE = True
 except ImportError:
-    FAKE_UA_AVAILABLE = False
-
-try:
-    import backoff
-    BACKOFF_AVAILABLE = True
-except ImportError:
-    BACKOFF_AVAILABLE = False
+    FAKE_UA_DISPONIBLE = False
 
 try:
     from curl_cffi import requests as curl_requests
-    CURL_CFFI_AVAILABLE = True
+    CURL_CFFI_DISPONIBLE = True
 except ImportError:
-    CURL_CFFI_AVAILABLE = False
+    CURL_CFFI_DISPONIBLE = False
 
-from lxml import html
+# Paramètres de tracking supprimés lors de la normalisation d'URL
+PARAMS_TRACKING = re.compile(r'^(utm_|fbclid|gclid|mc_cid|mc_eid|igshid|_ga)', re.IGNORECASE)
+
+AGENT_UTILISATEUR_DEFAUT = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+)
+
+TAILLE_LOT_PERSISTANCE = 100
+INTERVALLE_FLUSH_PERSISTANCE = 0.5
 
 
 @dataclass
-class CrawlConfig:
-    """Configuration for the crawler."""
-    start_urls: List[str]
-    max_depth: int = 3
-    max_urls: int = 10000
-    max_concurrent_per_domain: int = 5
-    max_concurrent_total: int = 100
+class ConfigurationCrawl:
+    """Configuration du robot d'exploration."""
+    urls_depart: List[str]
+    profondeur_max: int = 3
+    urls_max: int = 10000
+    max_concurrence_par_domaine: int = 5
+    max_concurrence_total: int = 100
     timeout: float = 30.0
-    retry_attempts: int = 3
-    retry_delay: float = 1.0
-    use_proxies: bool = False
-    proxy_list: List[str] = None
-    use_uvloop: bool = True
-    use_curl_cffi: bool = False
-    output_file: str = "scraped_data.jsonl"
-    visited_file: str = "visited.txt"
-    excluded_extensions: List[str] = None
-    allowed_domains: List[str] = None
+    tentatives_reessai: int = 3
+    delai_reessai: float = 1.0
+    delai_max_apres: float = 60.0
+    utiliser_proxies: bool = False
+    liste_proxies: List[str] = field(default_factory=list)
+    utiliser_uvloop: bool = True
+    utiliser_curl_cffi: bool = False
+    respecter_robots: bool = False
+    fichier_sortie: str = "scraped_data.jsonl"
+    fichier_visitees: str = "visited.txt"
+    extensions_exclues: List[str] = field(default_factory=list)
+    domaines_autorises: List[str] = field(default_factory=list)
+    nettoyer_params_tracking: bool = True
 
 
 @dataclass
-class PageData:
-    """Structured data extracted from a page."""
+class DonneesPage:
+    """Données structurées extraites d'une page."""
     url: str
-    title: str
-    paragraphs: List[str]
-    links: List[str]
-    timestamp: str
-    depth: int
-    status_code: int
+    titre: str
+    paragraphes: List[str]
+    liens: List[str]
+    horodatage: str
+    profondeur: int
+    code_statut: int
 
 
-class DomainLimiter:
-    """Rate limiter per domain to ensure politeness."""
-    
-    def __init__(self, max_concurrent: int):
-        self.max_concurrent = max_concurrent
+class LimiteurDomaine:
+    """Limiteur de débit par domaine pour garantir la politesse."""
+
+    def __init__(self, max_concurrence: int):
+        self.max_concurrence = max_concurrence
         self.semaphores: Dict[str, asyncio.Semaphore] = {}
-        self.lock = asyncio.Lock()
-    
-    async def acquire(self, domain: str):
-        """Acquire a slot for the given domain."""
-        async with self.lock:
-            if domain not in self.semaphores:
-                self.semaphores[domain] = asyncio.Semaphore(self.max_concurrent)
-        return await self.semaphores[domain].acquire()
-    
-    def release(self, domain: str):
-        """Release a slot for the given domain."""
-        if domain in self.semaphores:
-            self.semaphores[domain].release()
+        self.verrou = asyncio.Lock()
+
+    async def acquérir(self, domaine: str):
+        """Acquiert un slot pour le domaine donné."""
+        async with self.verrou:
+            if domaine not in self.semaphores:
+                self.semaphores[domaine] = asyncio.Semaphore(self.max_concurrence)
+        await self.semaphores[domaine].acquire()
+
+    def liberer(self, domaine: str):
+        """Libère un slot pour le domaine donné."""
+        if domaine in self.semaphores:
+            self.semaphores[domaine].release()
 
 
-class MassiveCrawler:
-    """High-performance asynchronous web crawler."""
-    
-    def __init__(self, config: CrawlConfig):
+class CrawlerMassif:
+    """Robot d'exploration web asynchrone haute performance."""
+
+    def __init__(self, config: ConfigurationCrawl):
         self.config = config
-        self.visited_urls: Set[str] = set()
-        self.url_queue: asyncio.Queue = asyncio.Queue()
-        self.domain_limiter = DomainLimiter(config.max_concurrent_per_domain)
-        self.total_semaphore = asyncio.Semaphore(config.max_concurrent_total)
-        self.stats = {
-            'pages_scraped': 0,
-            'errors': 0,
-            'start_time': None,
-            'last_update': None
+        self.urls_visitees: Set[str] = set()
+        # URLs déjà mises en file ou visitées : évite les doublons dans la file
+        self.urls_vues: Set[str] = set()
+        self.file_urls: asyncio.Queue = asyncio.Queue()
+        self.file_persistance: asyncio.Queue = asyncio.Queue()
+        self.limiteur_domaine = LimiteurDomaine(config.max_concurrence_par_domaine)
+        self.semaphore_total = asyncio.Semaphore(config.max_concurrence_total)
+        self.statistiques = {
+            'pages_extraites': 0,
+            'erreurs': 0,
+            'octets_telecharges': 0,
+            'debut': None,
         }
-        self.session: Optional[aiohttp.ClientSession] = None
-        self.ua = UserAgent() if FAKE_UA_AVAILABLE else None
-        self.proxy_index = 0
-        
-        # Load previously visited URLs
-        self._load_visited_urls()
-    
-    def _load_visited_urls(self):
-        """Load previously visited URLs from disk for resume capability."""
+        self.session_aiohttp: Optional[aiohttp.ClientSession] = None
+        self.session_curl = None
+        self.agent_user = UserAgent() if FAKE_UA_DISPONIBLE else None
+        self.indice_proxy = 0
+        self.limite_atteinte = False
+        self.parseurs_robots: Dict[str, urllib.robotparser.RobotFileParser] = {}
+        self._executeur: Optional[concurrent.futures.ThreadPoolExecutor] = None
+
+        # Chargement des URLs précédemment visitées
+        self._charger_urls_visitees()
+        self.urls_vues = set(self.urls_visitees)
+
+    # ------------------------------------------------------------------
+    # Persistance
+    # ------------------------------------------------------------------
+
+    def _charger_urls_visitees(self):
+        """Charge les URLs visitées depuis le disque pour la reprise."""
         try:
-            with open(self.config.visited_file, 'r', encoding='utf-8') as f:
-                self.visited_urls = set(line.strip() for line in f if line.strip())
-            print(f"Loaded {len(self.visited_urls)} previously visited URLs")
+            with open(self.config.fichier_visitees, 'r', encoding='utf-8') as f:
+                self.urls_visitees = {ligne.strip() for ligne in f if ligne.strip()}
+            print(f"{len(self.urls_visitees)} URLs précédemment visitées chargées")
         except FileNotFoundError:
-            print("No previous crawl data found, starting fresh")
-    
-    def _save_visited_url(self, url: str):
-        """Append a visited URL to disk immediately."""
-        with open(self.config.visited_file, 'a', encoding='utf-8') as f:
-            f.write(f"{url}\n")
-    
-    def _get_domain(self, url: str) -> str:
-        """Extract domain from URL."""
-        parsed = urlparse(url)
-        return parsed.netloc.lower()
-    
-    def _is_valid_url(self, url: str) -> bool:
-        """Check if URL should be crawled based on filters."""
-        if url in self.visited_urls:
-            return False
-        
-        parsed = urlparse(url)
-        
-        # Check allowed domains
-        if self.config.allowed_domains:
-            if parsed.netloc.lower() not in [d.lower() for d in self.config.allowed_domains]:
-                return False
-        
-        # Check excluded extensions
-        if self.config.excluded_extensions:
-            path_lower = parsed.path.lower()
-            for ext in self.config.excluded_extensions:
-                if path_lower.endswith(ext):
-                    return False
-        
-        # Only allow HTTP/HTTPS
-        if parsed.scheme not in ('http', 'https'):
-            return False
-        
-        return True
-    
-    def _normalize_url(self, url: str, base_url: str) -> str:
-        """Normalize and resolve URL."""
+            print("Aucune donnée de crawl précédente, démarrage à zéro")
+
+    async def _travailleur_persistance(self):
+        """Tâche d'écriture unique : regroupe les enregistrements JSONL et les URLs visitées.
+
+        task_done() n'est appelé qu'après l'écriture effective sur disque, donc
+        file_persistance.join() garantit qu'aucune donnée n'est perdue à l'arrêt.
+        """
+        lot_pages = []      # Enregistrements JSONL en attente d'écriture
+        lot_visitees = []   # URLs visitées en attente d'écriture
+        dernier_flush = time.monotonic()
         try:
-            absolute_url = urljoin(base_url, url)
-            parsed = urlparse(absolute_url)
-            
-            # Remove fragment
-            cleaned = parsed._replace(fragment='')
-            
-            # Normalize scheme and domain to lowercase
-            cleaned = cleaned._replace(scheme=cleaned.scheme.lower())
-            cleaned = cleaned._replace(netloc=cleaned.netloc.lower())
-            
-            return cleaned.geturl()
+            async with aiofiles.open(self.config.fichier_sortie, 'a', encoding='utf-8') as f_sortie, \
+                       aiofiles.open(self.config.fichier_visitees, 'a', encoding='utf-8') as f_visitees:
+                while True:
+                    try:
+                        attente = max(0.0, INTERVALLE_FLUSH_PERSISTANCE - (time.monotonic() - dernier_flush))
+                        element = await asyncio.wait_for(self.file_persistance.get(), timeout=attente)
+                    except asyncio.TimeoutError:
+                        element = None
+
+                    if element is not None:
+                        genre, charge = element
+                        if genre == 'page':
+                            lot_pages.append(charge)
+                        else:  # 'visitee'
+                            lot_visitees.append(charge + '\n')
+
+                    a_ecrire = (len(lot_pages) >= TAILLE_LOT_PERSISTANCE or
+                                len(lot_visitees) >= TAILLE_LOT_PERSISTANCE or
+                                (element is None and (lot_pages or lot_visitees)))
+                    if a_ecrire:
+                        if lot_pages:
+                            await f_sortie.write(''.join(lot_pages))
+                            for _ in range(len(lot_pages)):
+                                self.file_persistance.task_done()
+                            lot_pages.clear()
+                        if lot_visitees:
+                            await f_visitees.write(''.join(lot_visitees))
+                            for _ in range(len(lot_visitees)):
+                                self.file_persistance.task_done()
+                            lot_visitees.clear()
+                        await f_sortie.flush()
+                        await f_visitees.flush()
+                        dernier_flush = time.monotonic()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"Erreur du travailleur de persistance : {e}")
+
+    async def _enfiler_page(self, donnees_page: DonneesPage):
+        """Met une page en file pour persistance asynchrone."""
+        enregistrement = json.dumps(donnees_page.__dict__, ensure_ascii=False) + '\n'
+        await self.file_persistance.put(('page', enregistrement))
+
+    async def _enfiler_visitee(self, url: str):
+        """Met une URL visitée en file pour persistance asynchrone."""
+        await self.file_persistance.put(('visitee', url))
+
+    # ------------------------------------------------------------------
+    # Gestion des URLs
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _domaine_de(url: str) -> str:
+        """Extrait le domaine d'une URL."""
+        return urlparse(url).netloc.lower()
+
+    def _normaliser_url(self, url: str, url_base: str) -> Optional[str]:
+        """Normalise et résout une URL."""
+        try:
+            url_absolue = urljoin(url_base, url)
+            parsee = urlparse(url_absolue)
+
+            # Suppression du fragment
+            parsee = parsee._replace(fragment='')
+
+            # Normalisation du schéma et du domaine en minuscules
+            parsee = parsee._replace(scheme=parsee.scheme.lower())
+            parsee = parsee._replace(netloc=parsee.netloc.lower())
+
+            # Suppression des paramètres de tracking
+            if self.config.nettoyer_params_tracking and parsee.query:
+                conserves = [(k, v) for k, v in parse_qsl(parsee.query, keep_blank_values=True)
+                             if not PARAMS_TRACKING.match(k)]
+                parsee = parsee._replace(query=urlencode(conserves))
+
+            # Normalisation du slash final (conserver '/' racine)
+            chemin = parsee.path
+            if len(chemin) > 1 and chemin.endswith('/'):
+                parsee = parsee._replace(path=chemin.rstrip('/'))
+
+            return parsee.geturl()
         except Exception:
             return None
-    
-    def _get_user_agent(self) -> str:
-        """Get a random User-Agent string."""
-        if self.ua:
+
+    def _url_valide(self, url: str) -> bool:
+        """Vérifie si une URL doit être explorée selon les filtres."""
+        if url in self.urls_vues:
+            return False
+
+        parsee = urlparse(url)
+
+        # N'autoriser que HTTP/HTTPS
+        if parsee.scheme not in ('http', 'https'):
+            return False
+
+        # Vérification des domaines autorisés
+        if self.config.domaines_autorises:
+            autorises = {d.lower() for d in self.config.domaines_autorises}
+            if parsee.netloc.lower() not in autorises:
+                return False
+
+        # Vérification des extensions exclues
+        if self.config.extensions_exclues:
+            chemin_minuscule = parsee.path.lower()
+            if any(chemin_minuscule.endswith(ext) for ext in self.config.extensions_exclues):
+                return False
+
+        return True
+
+    # ------------------------------------------------------------------
+    # Récupération
+    # ------------------------------------------------------------------
+
+    def _agent_utilisateur(self) -> str:
+        """Retourne un User-Agent aléatoire."""
+        if self.agent_user:
             try:
-                return self.ua.random
-            except:
+                return self.agent_user.random
+            except Exception:
                 pass
-        return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-    
-    def _get_proxy(self) -> Optional[str]:
-        """Get next proxy from rotation."""
-        if not self.config.use_proxies or not self.config.proxy_list:
+        return AGENT_UTILISATEUR_DEFAUT
+
+    def _proxy_suivant(self) -> Optional[str]:
+        """Retourne le proxy suivant de la rotation."""
+        if not self.config.utiliser_proxies or not self.config.liste_proxies:
             return None
-        
-        proxy = self.config.proxy_list[self.proxy_index % len(self.config.proxy_list)]
-        self.proxy_index += 1
+        proxy = self.config.liste_proxies[self.indice_proxy % len(self.config.liste_proxies)]
+        self.indice_proxy += 1
         return proxy
-    
-    def _should_retry(self, status_code: int) -> bool:
-        """Determine if request should be retried based on status code."""
-        retryable_codes = {408, 429, 500, 502, 503, 504}
-        return status_code in retryable_codes
-    
-    async def _fetch_page(self, url: str) -> Tuple[int, Optional[str]]:
-        """Fetch a single page with error handling and retries."""
-        domain = self._get_domain(url)
-        proxy = self._get_proxy()
-        
-        for attempt in range(self.config.retry_attempts):
+
+    @staticmethod
+    def _doit_reessayer(code_statut: int) -> bool:
+        """Détermine si la requête doit être réessayée selon le code de statut."""
+        return code_statut in {408, 429, 500, 502, 503, 504}
+
+    @staticmethod
+    def _delai_backoff(tentative: int, base: float) -> float:
+        """Backoff exponentiel avec jitter."""
+        return base * (2 ** tentative) + (time.monotonic() % 0.25)
+
+    @staticmethod
+    def _delai_reessai_pour(tentative: int, delai_apres: Optional[str], config: ConfigurationCrawl) -> float:
+        """Calcule le délai en tenant compte de Retry-After si présent."""
+        if delai_apres:
             try:
-                await self.domain_limiter.acquire(domain)
-                await self.total_semaphore.acquire()
-                
-                headers = {'User-Agent': self._get_user_agent()}
-                proxy_url = proxy if proxy else None
-                
-                async with self.session.get(
-                    url,
-                    headers=headers,
-                    proxy=proxy_url,
-                    timeout=aiohttp.ClientTimeout(total=self.config.timeout)
-                ) as response:
-                    status = response.status
-                    if status == 200:
-                        content = await response.text()
-                        return status, content
-                    elif self._should_retry(status):
-                        if BACKOFF_AVAILABLE:
-                            await asyncio.sleep(self.config.retry_delay * (2 ** attempt))
-                        else:
-                            await asyncio.sleep(self.config.retry_delay)
-                        continue
+                delai = float(delai_apres)
+                if math.isfinite(delai) and delai >= 0:
+                    return min(delai, config.delai_max_apres)
+            except ValueError:
+                pass
+        return CrawlerMassif._delai_backoff(tentative, config.delai_reessai)
+
+    async def _recuperer_page_aiohttp(self, url: str) -> Tuple[int, Optional[str], Optional[str]]:
+        """Récupère une page avec aiohttp. Retourne (statut, contenu, delai_apres)."""
+        proxy = self._proxy_suivant()
+        en_tetes = {
+            'User-Agent': self._agent_utilisateur(),
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+        }
+
+        async with self.session_aiohttp.get(
+            url,
+            headers=en_tetes,
+            proxy=proxy,
+            timeout=aiohttp.ClientTimeout(total=self.config.timeout),
+            allow_redirects=True,
+        ) as reponse:
+            statut = reponse.status
+            delai_apres = reponse.headers.get('Retry-After')
+            if statut == 200:
+                contenu = await reponse.text(errors='replace')
+                return statut, contenu, delai_apres
+            return statut, None, delai_apres
+
+    async def _recuperer_page_curl(self, url: str) -> Tuple[int, Optional[str], Optional[str]]:
+        """Récupère une page avec curl_cffi (impersonation d'empreinte TLS)."""
+        proxy = self._proxy_suivant()
+        en_tetes = {
+            'User-Agent': self._agent_utilisateur(),
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+        }
+        parametres = {}
+        if proxy:
+            parametres['proxies'] = {'http': proxy, 'https': proxy}
+        reponse = await self.session_curl.get(
+            url,
+            headers=en_tetes,
+            timeout=self.config.timeout,
+            impersonate='chrome',
+            allow_redirects=True,
+            **parametres,
+        )
+        statut = reponse.status_code
+        delai_apres = reponse.headers.get('Retry-After')
+        if statut == 200:
+            return statut, reponse.text, delai_apres
+        return statut, None, delai_apres
+
+    async def _recuperer_page(self, url: str) -> Tuple[int, Optional[str]]:
+        """Récupère une page avec gestion d'erreurs et réessais."""
+        domaine = self._domaine_de(url)
+        utiliser_curl = (
+            self.config.utiliser_curl_cffi
+            and CURL_CFFI_DISPONIBLE
+            and self.session_curl is not None
+        )
+
+        for tentative in range(self.config.tentatives_reessai):
+            await self.limiteur_domaine.acquérir(domaine)
+            await self.semaphore_total.acquire()
+            try:
+                try:
+                    if utiliser_curl:
+                        statut, contenu, delai_apres = await self._recuperer_page_curl(url)
                     else:
-                        return status, None
-                        
-            except asyncio.TimeoutError:
-                if attempt < self.config.retry_attempts - 1:
-                    await asyncio.sleep(self.config.retry_delay * (2 ** attempt))
-                    continue
-                return 408, None
-            except aiohttp.ClientError as e:
-                if attempt < self.config.retry_attempts - 1:
-                    await asyncio.sleep(self.config.retry_delay * (2 ** attempt))
-                    continue
-                return 0, str(e)
-            except Exception as e:
-                return 0, str(e)
+                        statut, contenu, delai_apres = await self._recuperer_page_aiohttp(url)
+                except asyncio.TimeoutError:
+                    statut, contenu, delai_apres = 408, None, None
+                except Exception:
+                    # Erreurs réseau, erreurs curl_cffi, etc.
+                    statut, contenu, delai_apres = 0, None, None
+
+                if statut == 200 and contenu is not None:
+                    self.statistiques['octets_telecharges'] += len(contenu)
+                    return statut, contenu
+
+                # statut 0 = échec de transport ; toujours réessayable
+                reessayable = statut == 0 or self._doit_reessayer(statut)
+                if not reessayable or tentative == self.config.tentatives_reessai - 1:
+                    return (408 if statut == 408 else statut), None
+
+                delai = self._delai_reessai_pour(tentative, delai_apres, self.config)
             finally:
-                self.domain_limiter.release(domain)
-                self.total_semaphore.release()
-        
+                # Libération toujours effectuée des slots de politesse
+                self.limiteur_domaine.liberer(domaine)
+                self.semaphore_total.release()
+
+            # Attente en dehors de la sémaphore pour garder les slots disponibles
+            await asyncio.sleep(delai)
+
         return 0, None
-    
-    def _extract_content(self, html_content: str, url: str) -> PageData:
-        """Extract structured content from HTML."""
+
+    # ------------------------------------------------------------------
+    # robots.txt
+    # ------------------------------------------------------------------
+
+    async def _robots_autorise(self, url: str) -> bool:
+        """Vérifie robots.txt pour le domaine de l'URL (en cache par domaine)."""
+        if not self.config.respecter_robots:
+            return True
+
+        domaine = self._domaine_de(url)
+        if domaine not in self.parseurs_robots:
+            parseur = urllib.robotparser.RobotFileParser()
+            parseur.set_url(f"https://{domaine}/robots.txt")
+            try:
+                async with self.session_aiohttp.get(
+                    f"https://{domaine}/robots.txt",
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as reponse:
+                    if reponse.status == 200:
+                        texte = await reponse.text()
+                        parseur.parse(texte.splitlines())
+                    else:
+                        parseur.parse([])  # Pas de robots.txt -> tout autoriser
+            except Exception:
+                parseur.parse([])
+            self.parseurs_robots[domaine] = parseur
+
+        parseur = self.parseurs_robots[domaine]
         try:
-            tree = html.fromstring(html_content)
-            
-            # Extract title
-            title = tree.xpath('//title/text()')
-            title = title[0].strip() if title else "No title"
-            
-            # Extract paragraphs
-            paragraphs = tree.xpath('//p//text()')
-            paragraphs = [p.strip() for p in paragraphs if p.strip()]
-            
-            # Extract links
-            links = tree.xpath('//a/@href')
-            normalized_links = []
-            for link in links:
-                normalized = self._normalize_url(link, url)
-                if normalized and self._is_valid_url(normalized):
-                    normalized_links.append(normalized)
-            
-            return PageData(
+            return parseur.can_fetch(self._agent_utilisateur(), url)
+        except Exception:
+            return True
+
+    # ------------------------------------------------------------------
+    # Extraction de contenu (CPU-bound, exécutée dans un pool de threads)
+    # ------------------------------------------------------------------
+
+    def _extraire_contenu(self, contenu_html: str, url: str) -> DonneesPage:
+        """Extrait le contenu structuré d'une page HTML."""
+        try:
+            arbre = html.fromstring(contenu_html)
+
+            noeuds_titre = arbre.xpath('//title/text()')
+            titre = noeuds_titre[0].strip() if noeuds_titre else "Pas de titre"
+
+            paragraphes = arbre.xpath('//p//text()')
+            paragraphes = [p.strip() for p in paragraphes if p and p.strip()]
+
+            liens = arbre.xpath('//a/@href')
+            liens_normalises = []
+            for lien in liens:
+                normalise = self._normaliser_url(lien, url)
+                if normalise and self._url_valide(normalise):
+                    liens_normalises.append(normalise)
+            liens_normalises = list(dict.fromkeys(liens_normalises))
+
+            return DonneesPage(
                 url=url,
-                title=title,
-                paragraphs=paragraphs,
-                links=normalized_links,
-                timestamp=datetime.utcnow().isoformat(),
-                depth=0,  # Will be set by caller
-                status_code=200
+                titre=titre,
+                paragraphes=paragraphes,
+                liens=liens_normalises,
+                horodatage=datetime.now(timezone.utc).isoformat(),
+                profondeur=0,  # défini par l'appelant
+                code_statut=200,
             )
-        except Exception as e:
-            return PageData(
+        except Exception:
+            return DonneesPage(
                 url=url,
-                title="Error parsing page",
-                paragraphs=[],
-                links=[],
-                timestamp=datetime.utcnow().isoformat(),
-                depth=0,
-                status_code=0
+                titre="Erreur de parsing de la page",
+                paragraphes=[],
+                liens=[],
+                horodatage=datetime.now(timezone.utc).isoformat(),
+                profondeur=0,
+                code_statut=0,
             )
-    
-    async def _process_url(self, url: str, depth: int):
-        """Process a single URL: fetch, extract, and queue new URLs."""
-        if len(self.visited_urls) >= self.config.max_urls:
+
+    # ------------------------------------------------------------------
+    # Boucle de crawl
+    # ------------------------------------------------------------------
+
+    async def _traiter_url(self, url: str, profondeur: int):
+        """Traite une URL : récupère, extrait et met en file les nouvelles URLs."""
+        if self.limite_atteinte or profondeur > self.config.profondeur_max:
             return
-        
-        if depth > self.config.max_depth:
+
+        if self.config.respecter_robots and not await self._robots_autorise(url):
+            self.urls_visitees.add(url)
+            await self._enfiler_visitee(url)
             return
-        
-        status, content = await self._fetch_page(url)
-        
-        if status == 200 and content:
-            page_data = self._extract_content(content, url)
-            page_data.depth = depth
-            page_data.status_code = status
-            
-            # Save to JSONL
-            async with aiofiles.open(self.config.output_file, 'a', encoding='utf-8') as f:
-                await f.write(json.dumps(asdict(page_data), ensure_ascii=False) + '\n')
-            
-            # Mark as visited
-            self.visited_urls.add(url)
-            self._save_visited_url(url)
-            
-            # Queue new URLs
-            for link in page_data.links:
-                if link not in self.visited_urls:
-                    await self.url_queue.put((link, depth + 1))
-            
-            self.stats['pages_scraped'] += 1
+
+        statut, contenu = await self._recuperer_page(url)
+
+        self.urls_visitees.add(url)
+        await self._enfiler_visitee(url)
+
+        if statut == 200 and contenu:
+            donnees_page = await asyncio.get_running_loop().run_in_executor(
+                self._executeur, self._extraire_contenu, contenu, url
+            )
+            donnees_page.profondeur = profondeur
+            donnees_page.code_statut = statut
+
+            await self._enfiler_page(donnees_page)
+            self.statistiques['pages_extraites'] += 1
+
+            for lien in donnees_page.liens:
+                if profondeur + 1 <= self.config.profondeur_max and self._url_valide(lien):
+                    self.urls_vues.add(lien)
+                    await self.file_urls.put((lien, profondeur + 1))
         else:
-            self.stats['errors'] += 1
-            self.visited_urls.add(url)  # Mark failed URLs as visited to avoid retrying
-            self._save_visited_url(url)
-    
-    async def _monitor_progress(self):
-        """Display real-time progress statistics."""
+            self.statistiques['erreurs'] += 1
+
+        if len(self.urls_visitees) >= self.config.urls_max:
+            self.limite_atteinte = True
+
+    async def _suivre_progres(self):
+        """Affiche les statistiques de progression en temps réel."""
         while True:
             await asyncio.sleep(5)
-            
-            if self.stats['start_time']:
-                elapsed = time.time() - self.stats['start_time']
-                rate = self.stats['pages_scraped'] / elapsed if elapsed > 0 else 0
-                
-                print(f"\rProgress: {self.stats['pages_scraped']} pages | "
-                      f"Errors: {self.stats['errors']} | "
-                      f"Rate: {rate:.2f} pages/s | "
-                      f"Queue: {self.url_queue.qsize()}", end='', flush=True)
-    
-    async def run(self):
-        """Main crawling loop."""
-        # Initialize session
-        connector = aiohttp.TCPConnector(limit=self.config.max_concurrent_total)
-        timeout = aiohttp.ClientTimeout(total=self.config.timeout)
-        self.session = aiohttp.ClientSession(connector=connector, timeout=timeout)
-        
-        # Clear output file for fresh start
-        with open(self.config.output_file, 'w', encoding='utf-8') as f:
-            pass  # Create/truncate file
-        
-        # Seed the queue with start URLs
-        for url in self.config.start_urls:
-            normalized = self._normalize_url(url, url)
-            if normalized and self._is_valid_url(normalized):
-                await self.url_queue.put((normalized, 0))
-        
-        self.stats['start_time'] = time.time()
-        
-        # Start monitor task
-        monitor_task = asyncio.create_task(self._monitor_progress())
-        
-        # Create worker tasks
-        workers = [
-            asyncio.create_task(self._worker())
-            for _ in range(self.config.max_concurrent_total)
+            if self.statistiques['debut']:
+                ecoule = time.time() - self.statistiques['debut']
+                debit = self.statistiques['pages_extraites'] / ecoule if ecoule > 0 else 0
+                mo = self.statistiques['octets_telecharges'] / (1024 * 1024)
+                print(f"\rProgression : {self.statistiques['pages_extraites']} pages | "
+                      f"Erreurs : {self.statistiques['erreurs']} | "
+                      f"Débit : {debit:.2f} pages/s | "
+                      f"Téléchargé : {mo:.1f} Mo | "
+                      f"File : {self.file_urls.qsize()}", end='', flush=True)
+
+    async def executer(self):
+        """Boucle principale d'exploration."""
+        connecteur = aiohttp.TCPConnector(
+            limit=self.config.max_concurrence_total,
+            limit_per_host=self.config.max_concurrence_par_domaine,
+            ttl_dns_cache=300,
+        )
+        timeout_session = aiohttp.ClientTimeout(total=self.config.timeout)
+        self.session_aiohttp = aiohttp.ClientSession(connector=connecteur, timeout=timeout_session)
+
+        if self.config.utiliser_curl_cffi:
+            if CURL_CFFI_DISPONIBLE:
+                self.session_curl = curl_requests.AsyncSession()
+                print("Utilisation de curl_cffi pour l'impersonation TLS")
+            else:
+                print("Attention : --use-curl-cffi demandé mais curl_cffi n'est pas installé")
+
+        # Pool de threads dédié au parsing HTML (CPU-bound)
+        self._executeur = concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(32, (os.cpu_count() or 4) * 2)
+        )
+
+        # Crawl neuf (pas de reprise) : tronquer les sorties. Reprise : ajouter.
+        if not self.urls_visitees:
+            for chemin in (self.config.fichier_sortie, self.config.fichier_visitees):
+                with open(chemin, 'w', encoding='utf-8'):
+                    pass
+
+        # Amorçage de la file avec les URLs de départ
+        for url in self.config.urls_depart:
+            normalisee = self._normaliser_url(url, url)
+            if normalisee and self._url_valide(normalisee):
+                self.urls_vues.add(normalisee)
+                await self.file_urls.put((normalisee, 0))
+
+        self.statistiques['debut'] = time.time()
+
+        tache_persistance = asyncio.create_task(self._travailleur_persistance())
+        tache_monitor = asyncio.create_task(self._suivre_progres())
+        travailleurs = [
+            asyncio.create_task(self._travailleur())
+            for _ in range(self.config.max_concurrence_total)
         ]
-        
-        # Wait for queue to be empty and all workers to finish
-        await self.url_queue.join()
-        
-        # Cancel workers
-        for worker in workers:
-            worker.cancel()
-        
-        monitor_task.cancel()
-        
-        # Close session
-        await self.session.close()
-        
-        elapsed = time.time() - self.stats['start_time']
-        rate = self.stats['pages_scraped'] / elapsed if elapsed > 0 else 0
-        
-        print(f"\n\nCrawling completed!")
-        print(f"Total pages scraped: {self.stats['pages_scraped']}")
-        print(f"Total errors: {self.stats['errors']}")
-        print(f"Total time: {elapsed:.2f} seconds")
-        print(f"Average rate: {rate:.2f} pages/s")
-        print(f"Data saved to: {self.config.output_file}")
-        print(f"Visited URLs saved to: {self.config.visited_file}")
-    
-    async def _worker(self):
-        """Worker that processes URLs from the queue."""
+
+        try:
+            await self.file_urls.join()
+        finally:
+            for travailleur in travailleurs:
+                travailleur.cancel()
+            tache_monitor.cancel()
+
+            # Laisser la file de persistance se vider avant l'arrêt de l'écrivain
+            try:
+                await asyncio.wait_for(self.file_persistance.join(), timeout=30)
+            except Exception:
+                pass
+
+            tache_persistance.cancel()
+            try:
+                await tache_persistance
+            except (asyncio.CancelledError, Exception):
+                pass
+
+            if self.session_curl is not None:
+                try:
+                    await self.session_curl.close()
+                except Exception:
+                    pass
+            await self.session_aiohttp.close()
+            if self._executeur is not None:
+                self._executeur.shutdown(wait=False)
+
+        ecoule = time.time() - self.statistiques['debut']
+        debit = self.statistiques['pages_extraites'] / ecoule if ecoule > 0 else 0
+
+        print(f"\n\nExploration terminée !")
+        print(f"Total de pages extraites : {self.statistiques['pages_extraites']}")
+        print(f"Total d'erreurs : {self.statistiques['erreurs']}")
+        print(f"Temps total : {ecoule:.2f} secondes")
+        print(f"Débit moyen : {debit:.2f} pages/s")
+        print(f"Données enregistrées dans : {self.config.fichier_sortie}")
+        print(f"URLs visitées enregistrées dans : {self.config.fichier_visitees}")
+
+    async def _travailleur(self):
+        """Travailleur qui traite les URLs de la file."""
         while True:
             try:
-                url, depth = await self.url_queue.get()
-                
-                if len(self.visited_urls) >= self.config.max_urls:
-                    self.url_queue.task_done()
+                url, profondeur = await self.file_urls.get()
+
+                if self.limite_atteinte or url in self.urls_visitees:
+                    self.file_urls.task_done()
                     continue
-                
-                if url in self.visited_urls:
-                    self.url_queue.task_done()
-                    continue
-                
-                await self._process_url(url, depth)
-                self.url_queue.task_done()
-                
+
+                try:
+                    await self._traiter_url(url, profondeur)
+                finally:
+                    self.file_urls.task_done()
+
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                print(f"Worker error: {e}")
-                self.url_queue.task_done()
+                print(f"Erreur du travailleur : {e}")
+                try:
+                    self.file_urls.task_done()
+                except ValueError:
+                    pass
 
 
-def main():
-    """Main entry point."""
-    parser = argparse.ArgumentParser(description='Massive Async Web Crawler')
-    parser.add_argument('urls', nargs='+', help='Starting URLs')
-    parser.add_argument('--max-depth', type=int, default=3, help='Maximum crawl depth')
-    parser.add_argument('--max-urls', type=int, default=10000, help='Maximum URLs to crawl')
-    parser.add_argument('--max-concurrent', type=int, default=100, help='Max concurrent requests total')
-    parser.add_argument('--max-per-domain', type=int, default=5, help='Max concurrent requests per domain')
-    parser.add_argument('--timeout', type=float, default=30.0, help='Request timeout in seconds')
-    parser.add_argument('--retry-attempts', type=int, default=3, help='Number of retry attempts')
-    parser.add_argument('--output', default='scraped_data.jsonl', help='Output JSONL file')
-    parser.add_argument('--visited', default='visited.txt', help='Visited URLs file')
-    parser.add_argument('--no-uvloop', action='store_true', help='Disable uvloop even if available')
-    parser.add_argument('--use-curl-cffi', action='store_true', help='Use curl_cffi for TLS fingerprinting')
-    parser.add_argument('--proxies', nargs='+', help='List of proxy URLs')
-    parser.add_argument('--allowed-domains', nargs='+', help='Allowed domains (whitelist)')
-    
-    args = parser.parse_args()
-    
-    # Default excluded extensions
-    excluded_extensions = ['.pdf', '.jpg', '.jpeg', '.png', '.gif', '.zip', '.tar', '.gz', 
-                          '.mp3', '.mp4', '.avi', '.mov', '.exe', '.dmg', '.iso']
-    
-    config = CrawlConfig(
-        start_urls=args.urls,
-        max_depth=args.max_depth,
-        max_urls=args.max_urls,
-        max_concurrent_per_domain=args.max_per_domain,
-        max_concurrent_total=args.max_concurrent,
-        timeout=args.timeout,
-        retry_attempts=args.retry_attempts,
-        use_proxies=args.proxies is not None,
-        proxy_list=args.proxies or [],
-        use_uvloop=not args.no_uvloop and UVLOOP_AVAILABLE,
-        use_curl_cffi=args.use_curl_cffi,
-        output_file=args.output,
-        visited_file=args.visited,
-        excluded_extensions=excluded_extensions,
-        allowed_domains=args.allowed_domains
+def principal():
+    """Point d'entrée principal."""
+    analyseur = argparse.ArgumentParser(description='Robot d\'exploration web asynchrone massif')
+    analyseur.add_argument('urls', nargs='+', help='URLs de départ')
+    analyseur.add_argument('--max-depth', type=int, default=3, help='Profondeur maximale de crawl')
+    analyseur.add_argument('--max-urls', type=int, default=10000, help='Nombre maximum d\'URLs à explorer')
+    analyseur.add_argument('--max-concurrent', type=int, default=100, help='Requêtes simultanées totales max')
+    analyseur.add_argument('--max-per-domain', type=int, default=5, help='Requêtes simultanées max par domaine')
+    analyseur.add_argument('--timeout', type=float, default=30.0, help='Timeout des requêtes en secondes')
+    analyseur.add_argument('--retry-attempts', type=int, default=3, help='Nombre de tentatives de réessai')
+    analyseur.add_argument('--retry-delay', type=float, default=1.0, help='Délai de base du backoff en secondes')
+    analyseur.add_argument('--output', default='scraped_data.jsonl', help='Fichier JSONL de sortie')
+    analyseur.add_argument('--visited', default='visited.txt', help='Fichier des URLs visitées')
+    analyseur.add_argument('--no-uvloop', action='store_true', help='Désactiver uvloop même s\'il est disponible')
+    analyseur.add_argument('--use-curl-cffi', action='store_true', help='Utiliser curl_cffi pour l\'impersonation TLS')
+    analyseur.add_argument('--respect-robots', action='store_true', help='Respecter robots.txt')
+    analyseur.add_argument('--no-strip-tracking', action='store_true', help='Conserver les paramètres de tracking dans les URLs')
+    analyseur.add_argument('--proxies', nargs='+', help='Liste d\'URLs de proxies')
+    analyseur.add_argument('--allowed-domains', nargs='+', help='Domaines autorisés (liste blanche)')
+
+    arguments = analyseur.parse_args()
+
+    extensions_exclues = ['.pdf', '.jpg', '.jpeg', '.png', '.gif', '.zip', '.tar', '.gz',
+                          '.mp3', '.mp4', '.avi', '.mov', '.exe', '.dmg', '.iso',
+                          '.css', '.js', '.woff', '.woff2']
+
+    config = ConfigurationCrawl(
+        urls_depart=arguments.urls,
+        profondeur_max=arguments.max_depth,
+        urls_max=arguments.max_urls,
+        max_concurrence_par_domaine=arguments.max_per_domain,
+        max_concurrence_total=arguments.max_concurrent,
+        timeout=arguments.timeout,
+        tentatives_reessai=arguments.retry_attempts,
+        delai_reessai=arguments.retry_delay,
+        utiliser_proxies=arguments.proxies is not None,
+        liste_proxies=arguments.proxies or [],
+        utiliser_uvloop=not arguments.no_uvloop and UVLOOP_DISPONIBLE,
+        utiliser_curl_cffi=arguments.use_curl_cffi,
+        respecter_robots=arguments.respect_robots,
+        fichier_sortie=arguments.output,
+        fichier_visitees=arguments.visited,
+        extensions_exclues=extensions_exclues,
+        domaines_autorises=arguments.allowed_domains,
+        nettoyer_params_tracking=not arguments.no_strip_tracking,
     )
-    
-    # Use uvloop if available and enabled
-    if config.use_uvloop:
-        print("Using uvloop for enhanced performance")
+
+    if config.utiliser_uvloop:
+        print("Utilisation d'uvloop pour des performances accrues")
         uvloop.install()
-    
-    # Create and run crawler
-    crawler = MassiveCrawler(config)
-    
+
+    crawler = CrawlerMassif(config)
+
     try:
-        asyncio.run(crawler.run())
+        asyncio.run(crawler.executer())
     except KeyboardInterrupt:
-        print("\nCrawling interrupted by user")
+        print("\nExploration interrompue par l'utilisateur")
         sys.exit(0)
 
 
 if __name__ == '__main__':
-    main()
+    principal()
